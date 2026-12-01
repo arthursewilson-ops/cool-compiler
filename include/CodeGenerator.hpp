@@ -82,6 +82,11 @@ private:
     std::string emitStringLiteral(const std::string& value);
     std::string emitDefaultValue(const std::string& coolType);
 
+    // Em CodeGenerator.hpp (seção private)
+   int inheritanceDistance(const std::string& childClass, const std::string& targetAncestor) const;
+   std::string boxValueIfNeeded(const std::string& valReg, const std::string& fromCoolType,
+                             const std::string& toCoolType);
+
 public:
     CodeGenerator(std::shared_ptr<ProgramASTNode> ast, const SemanticAnalyzer& sem)
         : astRoot(std::move(ast)), semantic(sem) {}
