@@ -5,6 +5,7 @@
 #include <string>
 
 #include "AST.hpp"
+#include "CodeGenerator.hpp"
 #include "Lexer.hpp"
 #include "Parser.hpp"
 #include "SemanticAnalyzer.hpp"
@@ -13,35 +14,30 @@
 // ============================================================================
 // main.cpp  (Driver do compilador)
 // ----------------------------------------------------------------------------
-// O pipeline agora é explícito e linear — cada fase consome o produto da
-// anterior e nada é refeito:
 //
-//   texto --[Lexer]--> Token --[Parser]--> AST --[SemanticAnalyzer]--> ok/erros
-//
-// Antes, o main instanciava o parser E o analisador semântico passando o texto
-// nas duas vezes; o semântico tinha um parser dentro dele e lexava/parseava o
-// mesmo arquivo de novo. Aqui o Lexer é criado uma vez só e a AST é construída
-// uma vez só.
+//   texto --[Lexer]--> Token --[Parser]--> AST --[SemanticAnalyzer]--> AST tipada --[CodeGenerator]--> Bril
 //
 // Uso:
 //   coolc <arquivo.cl>              analisa (léxico + sintático + semântico)
 //   coolc --tokens <arquivo.cl>     mostra só os tokens (fase 1)
 //   coolc --ast <arquivo.cl>        mostra a árvore sintática abstrata
 //   coolc --trace <arquivo.cl>      mostra a análise semântica passo a passo
+//   coolc --bril <arquivo.cl>       gera o código intermediário Bril no stdout
+//   coolc -o <saida.bril> <arq.cl>  salva o código Bril gerado em arquivo
 //   coolc --help
-//
-// Cada flag existe para poder demonstrar uma fase isolada na apresentação.
 // ============================================================================
 
 namespace {
 
 void usage(const char* prog) {
-    std::cout << "Uso: " << prog << " [--tokens|--ast|--trace|--help] <arquivo.cl>\n\n"
+    std::cout << "Uso: " << prog << " [--tokens|--ast|--trace|--bril|-o <saida>|--help] <arquivo.cl>\n\n"
               << "  (sem flags)  analisa o programa completo e reporta erros\n"
               << "  --tokens     imprime apenas a lista de tokens (análise léxica)\n"
               << "  --ast        imprime a árvore sintática abstrata\n"
               << "  --trace      mostra a tabela de símbolos e o tipo inferido de\n"
               << "               cada atributo/método durante a análise semântica\n"
+              << "  --bril       emite apenas o código Bril gerado na saída padrão\n"
+              << "  -o <arquivo> grava o código Bril gerado no arquivo especificado\n"
               << "  --help       esta mensagem\n";
 }
 
@@ -57,8 +53,17 @@ bool readFile(const std::string& path, std::string& out) {
     return true;
 }
 
-// Fase 1 isolada: mostre o que o lexer produz, sem parser nenhum.
-// Devolve false se algum token ERROR foi encontrado (código de saída 1).
+bool writeFile(const std::string& path, const std::string& content) {
+    std::ofstream arquivo(path);
+    if (!arquivo.is_open()) {
+        std::cerr << "Erro ao criar arquivo de saída: " << path << "\n";
+        return false;
+    }
+    arquivo << content;
+    return true;
+}
+
+// Fase 1 isolada: mostra o que o lexer produz, sem parser.
 bool printTokens(const std::string& source) {
     Lexer lexer(source);
     bool hadError = false;
@@ -79,9 +84,11 @@ int main(int argc, char* argv[]) {
     bool tokensOnly = false;
     bool printAst = false;
     bool trace = false;
+    bool emitBril = false;
     std::string caminhoArquivo;
+    std::string arquivoSaida;
 
-    // 1. Interpretação simples dos argumentos
+    // 1. Interpretação dos argumentos de linha de comando
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--help" || arg == "-h") {
@@ -94,6 +101,14 @@ int main(int argc, char* argv[]) {
             printAst = true;
         } else if (arg == "--trace") {
             trace = true;
+        } else if (arg == "--bril") {
+            emitBril = true;
+        } else if (arg == "-o") {
+            if (i + 1 >= argc) {
+                std::cerr << "Erro: Esperado caminho do arquivo após '-o'.\n";
+                return 1;
+            }
+            arquivoSaida = argv[++i];
         } else if (!arg.empty() && arg[0] == '-') {
             std::cerr << "Opção desconhecida: " << arg << "\n";
             usage(argv[0]);
@@ -115,7 +130,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // 3. Fase 1 — análise léxica
+    // 3. Fase 1 — análise léxica isolada
     if (tokensOnly) {
         return printTokens(conteudo) ? 0 : 1;
     }
@@ -129,7 +144,12 @@ int main(int argc, char* argv[]) {
         std::cerr << "Análise sintática concluída com erros. Verifique as mensagens acima.\n";
         return 1;
     }
-    std::cout << "Análise sintática concluída com sucesso. Nenhum erro encontrado.\n";
+
+    // Quando --bril está ativo, evitamos sujar o stdout com mensagens de status
+    // para que o pipe `./coolc --bril prog.cl | bril2json | brili` funcione limpo.
+    if (!emitBril) {
+        std::cout << "Análise sintática concluída com sucesso. Nenhum erro encontrado.\n";
+    }
 
     if (printAst) {
         ast->print();
@@ -139,7 +159,7 @@ int main(int argc, char* argv[]) {
     // semânticos (stderr) quando os dois fluxos são redirecionados juntos.
     std::cout.flush();
 
-    // 5. Fase 3 — análise semântica: AST -> verificação de tipos
+    // 5. Fase 3 — análise semântica: AST -> verificação e anotação de tipos
     SemanticAnalyzer semantic(ast, trace);
     bool semResult = semantic.analyze();
 
@@ -147,10 +167,34 @@ int main(int argc, char* argv[]) {
         semantic.printSummary();
     }
 
-    if (semResult) {
-        std::cout << "Análise semântica concluída com sucesso. Nenhum erro encontrado.\n";
-    } else {
-        std::cout << "Análise semântica concluída com erros. Verifique as mensagens acima.\n";
+    if (!semResult) {
+        if (!emitBril) {
+            std::cout << "Análise semântica concluída com erros. Verifique as mensagens acima.\n";
+        }
+        return 1;
     }
-    return semResult ? 0 : 1;
+
+    if (!emitBril) {
+        std::cout << "Análise semântica concluída com sucesso. Nenhum erro encontrado.\n";
+    }
+
+    // 6. Fase 4 — geração de código: AST tipada -> Bril
+    if (emitBril || !arquivoSaida.empty()) {
+        CodeGenerator codegen(ast, semantic);
+        std::string brilCode = codegen.generate();
+
+        if (emitBril) {
+            std::cout << brilCode;
+        }
+        if (!arquivoSaida.empty()) {
+            if (!writeFile(arquivoSaida, brilCode)) {
+                return 1;
+            }
+            if (!emitBril) {
+                std::cout << "Código Bril gerado com sucesso em: " << arquivoSaida << "\n";
+            }
+        }
+    }
+
+    return 0;
 }
