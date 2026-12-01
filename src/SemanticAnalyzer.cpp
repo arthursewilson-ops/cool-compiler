@@ -513,39 +513,47 @@ std::string SemanticAnalyzer::lub(std::string type1, std::string type2,
 }
 
 // Função recursiva principal que percorre a AST de expressões e retorna seu tipo inferido
+// Função recursiva principal que percorre a AST de expressões, anota o nó
+// com seu tipo estático inferido e retorna esse tipo.
 std::string SemanticAnalyzer::checkExprType(const std::shared_ptr<ExprNode>& expr,
                                             const std::string& currentClass) {
     if (!expr) return ERROR_TYPE;
 
+    // Helper que grava o tipo no nó da AST e o devolve em uma única operação
+    auto finish = [&expr](const std::string& type) -> std::string {
+        expr->inferredType = type;
+        return type;
+    };
+
     // 1. TERMINAIS E LITERAIS
-    if (std::dynamic_pointer_cast<IntASTNode>(expr)) return "Int";
-    if (std::dynamic_pointer_cast<StringASTNode>(expr)) return "String";
-    if (std::dynamic_pointer_cast<BoolASTNode>(expr)) return "Bool";
+    if (std::dynamic_pointer_cast<IntASTNode>(expr)) return finish("Int");
+    if (std::dynamic_pointer_cast<StringASTNode>(expr)) return finish("String");
+    if (std::dynamic_pointer_cast<BoolASTNode>(expr)) return finish("Bool");
 
     // Identificadores / Variáveis
     if (auto objNode = std::dynamic_pointer_cast<ObjectASTNode>(expr)) {
-        if (objNode->name == "self") return "SELF_TYPE";
+        if (objNode->name == "self") return finish("SELF_TYPE");
 
         std::string type = symbolTable.lookup(objNode->name);
         if (type.empty()) {
             logError(objNode->line,
                      "Identificador '" + objNode->name + "' não foi declarado no escopo.");
-            return ERROR_TYPE;
+            return finish(ERROR_TYPE);
         }
-        return type;
+        return finish(type);
     }
 
     // 2. ATRIBUIÇÃO (x <- expr)
     if (auto assignNode = std::dynamic_pointer_cast<AssignASTNode>(expr)) {
         if (assignNode->name == "self") {
             logError(assignNode->line, "Não é permitido atribuir valor a 'self'.");
-            return ERROR_TYPE;
+            return finish(ERROR_TYPE);
         }
 
         std::string varType = symbolTable.lookup(assignNode->name);
         if (varType.empty()) {
             logError(assignNode->line, "Variável '" + assignNode->name + "' não declarada.");
-            return ERROR_TYPE;
+            return finish(ERROR_TYPE);
         }
 
         std::string exprType = checkExprType(assignNode->value, currentClass);
@@ -554,7 +562,7 @@ std::string SemanticAnalyzer::checkExprType(const std::shared_ptr<ExprNode>& exp
                                            "': esperado '" + varType + "', mas obtido '" +
                                            exprType + "'.");
         }
-        return exprType;
+        return finish(exprType);
     }
 
     // 3. OPERAÇÕES ARITMÉTICAS E LÓGICAS (BinaryOpASTNode)
@@ -562,27 +570,24 @@ std::string SemanticAnalyzer::checkExprType(const std::shared_ptr<ExprNode>& exp
         std::string leftType = checkExprType(binOp->left, currentClass);
         std::string rightType = checkExprType(binOp->right, currentClass);
 
-        // Operadores Aritméticos (+, -, *, /)
         if (binOp->op == "+" || binOp->op == "-" || binOp->op == "*" || binOp->op == "/") {
             if (!isSubtype(leftType, "Int", currentClass) ||
                 !isSubtype(rightType, "Int", currentClass)) {
                 logError(binOp->line,
                          "Operador '" + binOp->op + "' exige operandos do tipo 'Int'.");
             }
-            return "Int";
+            return finish("Int");
         }
 
-        // Operadores de Comparação Relacional (<, <=)
         if (binOp->op == "<" || binOp->op == "<=") {
             if (!isSubtype(leftType, "Int", currentClass) ||
                 !isSubtype(rightType, "Int", currentClass)) {
                 logError(binOp->line,
                          "Operador '" + binOp->op + "' exige operandos do tipo 'Int'.");
             }
-            return "Bool";
+            return finish("Bool");
         }
 
-        // Operador de Igualdade (=)
         if (binOp->op == "=") {
             if ((leftType == "Int" || leftType == "String" || leftType == "Bool" ||
                  rightType == "Int" || rightType == "String" || rightType == "Bool") &&
@@ -590,7 +595,7 @@ std::string SemanticAnalyzer::checkExprType(const std::shared_ptr<ExprNode>& exp
                 logError(binOp->line, "Comparação de igualdade '=' entre tipos básicos distintos ('" +
                                           leftType + "' e '" + rightType + "').");
             }
-            return "Bool";
+            return finish("Bool");
         }
     }
 
@@ -598,20 +603,20 @@ std::string SemanticAnalyzer::checkExprType(const std::shared_ptr<ExprNode>& exp
     if (auto unOp = std::dynamic_pointer_cast<UnaryOpASTNode>(expr)) {
         std::string operandType = checkExprType(unOp->operand, currentClass);
 
-        if (unOp->op == "~") {  // Negação de inteiro
+        if (unOp->op == "~") {
             if (!isSubtype(operandType, "Int", currentClass)) {
                 logError(unOp->line, "Operador '~' exige tipo 'Int'.");
             }
-            return "Int";
+            return finish("Int");
         }
-        if (unOp->op == "not") {  // Negação lógica
+        if (unOp->op == "not") {
             if (!isSubtype(operandType, "Bool", currentClass)) {
                 logError(unOp->line, "Operador 'not' exige tipo 'Bool'.");
             }
-            return "Bool";
+            return finish("Bool");
         }
-        if (unOp->op == "isvoid") {  // Teste de ponteiro nulo
-            return "Bool";
+        if (unOp->op == "isvoid") {
+            return finish("Bool");
         }
     }
 
@@ -620,39 +625,36 @@ std::string SemanticAnalyzer::checkExprType(const std::shared_ptr<ExprNode>& exp
         if (newObj->typeName != "SELF_TYPE" && classTable.count(newObj->typeName) == 0) {
             logError(newObj->line,
                      "Instanciação 'new " + newObj->typeName + "' de classe não declarada.");
-            return ERROR_TYPE;
+            return finish(ERROR_TYPE);
         }
-        return newObj->typeName;
+        return finish(newObj->typeName);
     }
 
     // 6. DISPATCH DINÂMICO E ESTÁTICO (DispatchASTNode)
     if (auto dispatch = std::dynamic_pointer_cast<DispatchASTNode>(expr)) {
         std::string targetType = checkExprType(dispatch->expr, currentClass);
-        if (isErrorType(targetType)) return ERROR_TYPE;
+        if (isErrorType(targetType)) return finish(ERROR_TYPE);
 
         std::string realTargetType = resolveType(targetType, currentClass);
 
-        // Se for Dispatch Estático (expr@TYPE.method(...))
         if (!dispatch->typeExpr.empty()) {
             if (classTable.find(dispatch->typeExpr) == classTable.end()) {
                 logError(dispatch->line, "Classe '" + dispatch->typeExpr +
                                              "' não declarada no dispatch estático.");
-                return ERROR_TYPE;
+                return finish(ERROR_TYPE);
             }
             if (!isSubtype(targetType, dispatch->typeExpr, currentClass)) {
                 logError(dispatch->line, "Expressão do dispatch estático não é do tipo '" +
                                              dispatch->typeExpr + "'.");
-                return ERROR_TYPE;
+                return finish(ERROR_TYPE);
             }
             realTargetType = dispatch->typeExpr;
         }
 
-        // Tipo do receptor desconhecido: a causa já foi reportada na declaração.
         if (classTable.find(realTargetType) == classTable.end()) {
-            return ERROR_TYPE;
+            return finish(ERROR_TYPE);
         }
 
-        // Procura pelo método na classe ou em seus ancestrais
         MethodSymbol* method = findMethodInAncestors(realTargetType, dispatch->name);
         if (!method) {
             auto methodsIt = classMethods.find(realTargetType);
@@ -665,10 +667,9 @@ std::string SemanticAnalyzer::checkExprType(const std::shared_ptr<ExprNode>& exp
         if (!method) {
             logError(dispatch->line, "Método '" + dispatch->name + "' não encontrado na classe '" +
                                          realTargetType + "'.");
-            return ERROR_TYPE;
+            return finish(ERROR_TYPE);
         }
 
-        // Valida argumentos do dispatch
         if (dispatch->args.size() != method->formals.size()) {
             logError(dispatch->line, "Número incorreto de argumentos para o método '" +
                                          dispatch->name + "'.");
@@ -684,12 +685,12 @@ std::string SemanticAnalyzer::checkExprType(const std::shared_ptr<ExprNode>& exp
             }
         }
 
-        if (method->returnType == "SELF_TYPE") return targetType;
-        if (classTable.find(method->returnType) == classTable.end()) return ERROR_TYPE;
-        return method->returnType;
+        if (method->returnType == "SELF_TYPE") return finish(targetType);
+        if (classTable.find(method->returnType) == classTable.end()) return finish(ERROR_TYPE);
+        return finish(method->returnType);
     }
 
-    // Chamada de Método Local (self.method(...))
+    // Chamada de Método Local (id(...))
     if (auto localCall = std::dynamic_pointer_cast<LocalCallASTNode>(expr)) {
         MethodSymbol* method = findMethodInAncestors(currentClass, localCall->name);
         if (!method) {
@@ -703,7 +704,7 @@ std::string SemanticAnalyzer::checkExprType(const std::shared_ptr<ExprNode>& exp
         if (!method) {
             logError(localCall->line, "Método local '" + localCall->name +
                                           "' não declarado na classe '" + currentClass + "'.");
-            return ERROR_TYPE;
+            return finish(ERROR_TYPE);
         }
 
         if (localCall->args.size() != method->formals.size()) {
@@ -721,9 +722,9 @@ std::string SemanticAnalyzer::checkExprType(const std::shared_ptr<ExprNode>& exp
             }
         }
 
-        if (method->returnType == "SELF_TYPE") return "SELF_TYPE";
-        if (classTable.find(method->returnType) == classTable.end()) return ERROR_TYPE;
-        return method->returnType;
+        if (method->returnType == "SELF_TYPE") return finish("SELF_TYPE");
+        if (classTable.find(method->returnType) == classTable.end()) return finish(ERROR_TYPE);
+        return finish(method->returnType);
     }
 
     // 7. CONTROLE DE FLUXO: IF, WHILE, BLOCK
@@ -736,8 +737,7 @@ std::string SemanticAnalyzer::checkExprType(const std::shared_ptr<ExprNode>& exp
         std::string thenType = checkExprType(ifNode->thenExpr, currentClass);
         std::string elseType = checkExprType(ifNode->elseExpr, currentClass);
 
-        // O retorno de um IF é o Menor Ancestral Comum das duas ramificações
-        return lub(thenType, elseType, currentClass);
+        return finish(lub(thenType, elseType, currentClass));
     }
 
     if (auto whileNode = std::dynamic_pointer_cast<WhileASTNode>(expr)) {
@@ -747,7 +747,7 @@ std::string SemanticAnalyzer::checkExprType(const std::shared_ptr<ExprNode>& exp
         }
 
         checkExprType(whileNode->body, currentClass);
-        return "Object";  // Laços em COOL sempre retornam tipo Object
+        return finish("Object");
     }
 
     if (auto blockNode = std::dynamic_pointer_cast<BlockASTNode>(expr)) {
@@ -755,7 +755,7 @@ std::string SemanticAnalyzer::checkExprType(const std::shared_ptr<ExprNode>& exp
         for (const auto& e : blockNode->expressions) {
             lastType = checkExprType(e, currentClass);
         }
-        return lastType;  // Retorna o tipo da última expressão do bloco
+        return finish(lastType);
     }
 
     // 8. DECLARAÇÃO DE VARIÁVEIS LOCAIS (LetASTNode)
@@ -768,9 +768,6 @@ std::string SemanticAnalyzer::checkExprType(const std::shared_ptr<ExprNode>& exp
                 continue;
             }
 
-            // Valida se o tipo declarado para a variável existe no programa.
-            // Se não existir, o símbolo recebe o tipo-sentinela <error> para
-            // não derrubar o compilador nem gerar erros em cascata.
             std::string bindType = bind.type;
             if (bind.type != "SELF_TYPE" && classTable.count(bind.type) == 0) {
                 logError(letNode->line, "Tipo não declarado '" + bind.type + "' no 'let' para a variável '" +
@@ -778,8 +775,6 @@ std::string SemanticAnalyzer::checkExprType(const std::shared_ptr<ExprNode>& exp
                 bindType = ERROR_TYPE;
             }
 
-            // A expressão de inicialização (se houver) é avaliada NO ESCOPO ANTERIOR
-            // (antes que esta nova variável seja adicionada à tabela)
             if (bind.init) {
                 std::string initType = checkExprType(bind.init, currentClass);
                 if (!isErrorType(bindType) && !isSubtype(initType, bindType, currentClass)) {
@@ -789,23 +784,19 @@ std::string SemanticAnalyzer::checkExprType(const std::shared_ptr<ExprNode>& exp
                 }
             }
 
-            // Cria um NOVO subescopo para este binding específico.
-            // Isso permite que um binding posterior sombreie (shadow) este identificador.
             symbolTable.enterScope();
             symbolTable.addSymbol(bind.name, bindType);
             scopesEntered++;
         }
 
-        // Avalia o corpo do let com todos os subescopos empilhados
         std::string bodyType = checkExprType(letNode->body, currentClass);
 
-        // Desempilha exatamente a mesma quantidade de escopos abertos para os bindings
         while (scopesEntered > 0) {
             symbolTable.exitScope();
             scopesEntered--;
         }
 
-        return bodyType;
+        return finish(bodyType);
     }
 
     // 9. CASE (CaseASTNode)
@@ -816,37 +807,30 @@ std::string SemanticAnalyzer::checkExprType(const std::shared_ptr<ExprNode>& exp
         std::unordered_set<std::string> branchTypes;
 
         for (const auto& branch : caseNode->branches) {
-            // Regra 1: O identificador da variável do ramo não pode ser 'self'
             if (branch.name == "self") {
                 logError(caseNode->line, "'self' não pode ser usado como nome de variável em um ramo de 'case'.");
             }
 
-            // Regra 2: 'SELF_TYPE' é proibido como tipo de ramo no case
             std::string branchType = branch.type;
             if (branch.type == "SELF_TYPE") {
                 logError(caseNode->line, "O tipo 'SELF_TYPE' não pode ser usado em uma ramificação de 'case'.");
                 branchType = ERROR_TYPE;
-            }
-            // Regra 3: Valida se o tipo declarado existe no programa
-            else if (classTable.count(branch.type) == 0) {
+            } else if (classTable.count(branch.type) == 0) {
                 logError(caseNode->line, "Tipo não declarado '" + branch.type + "' na ramificação do 'case'.");
                 branchType = ERROR_TYPE;
             }
 
-            // Regra 4: Duplicidade de tipos nas ramificações
             if (branchTypes.count(branch.type) > 0) {
                 logError(caseNode->line, "Tipo '" + branch.type + "' duplicado em ramificações do 'case'.");
             }
             branchTypes.insert(branch.type);
 
-            // Cria o escopo isolado do ramo e adiciona a variável
             symbolTable.enterScope();
             symbolTable.addSymbol(branch.name, branchType);
 
             std::string branchExprType = checkExprType(branch.expr, currentClass);
             symbolTable.exitScope();
 
-            // Acumula o resultado usando LUB (Least Upper Bound / Menor Ancestral Comum)
             if (resultType.empty()) {
                 resultType = branchExprType;
             } else {
@@ -854,10 +838,10 @@ std::string SemanticAnalyzer::checkExprType(const std::shared_ptr<ExprNode>& exp
             }
         }
 
-        return resultType;
+        return finish(resultType.empty() ? "Object" : resultType);
     }
 
-    return "Object";
+    return finish("Object");
 }
 
 // Checagem de Tipos e Escopos
