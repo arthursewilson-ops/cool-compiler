@@ -104,6 +104,10 @@ private:
     void checkTypes();
 
 public:
+    const auto& getClassTable() const { return classTable; }
+    const auto& getClassAttributes() const { return classAttributes; }
+    const auto& getClassMethods() const { return classMethods; }
+
     explicit SemanticAnalyzer(std::shared_ptr<ProgramASTNode> ast, bool trace = false)
         : astRoot(std::move(ast)), traceEnabled(trace) {}
 
