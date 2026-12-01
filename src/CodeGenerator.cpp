@@ -387,6 +387,60 @@ std::string CodeGenerator::emitStringLiteral(const std::string& value) {
     return ptrReg;
 }
 
+// Retorna a distância de herança entre childClass e targetAncestor (0 se iguais, -1 se não herda)
+int CodeGenerator::inheritanceDistance(const std::string& childClass,
+                                       const std::string& targetAncestor) const {
+    int dist = 0;
+    std::string curr = childClass;
+    while (!curr.empty()) {
+        if (curr == targetAncestor) return dist;
+        auto it = layouts.find(curr);
+        if (it == layouts.end()) break;
+        curr = it->second.parent;
+        dist++;
+    }
+    return -1;
+}
+
+// Encaixota (box) Int/Bool em um objeto ptr<int> na heap quando atribuído a Object
+std::string CodeGenerator::boxValueIfNeeded(const std::string& valReg,
+                                            const std::string& fromCoolType,
+                                            const std::string& toCoolType) {
+    std::string resolvedFrom = resolveCoolType(fromCoolType, currentClassName);
+    std::string resolvedTo = resolveCoolType(toCoolType, currentClassName);
+
+    if ((resolvedFrom == "Int" || resolvedFrom == "Bool") && resolvedTo == "Object") {
+        int tag = layouts.at(resolvedFrom).classTag;
+        std::string sz = newTemp("box_sz");
+        std::string ptr = newTemp("box_ptr");
+        std::string tagReg = newTemp("box_tag");
+        std::string one = newTemp("one");
+        std::string two = newTemp("two");
+        std::string szSlot = newTemp("sz_slot");
+        std::string valSlot = newTemp("val_slot");
+
+        out << "  " << sz << ": int = const 3;\n";
+        out << "  " << ptr << ": ptr<int> = alloc " << sz << ";\n";
+        out << "  " << tagReg << ": int = const " << tag << ";\n";
+        out << "  store " << ptr << " " << tagReg << ";\n";
+        out << "  " << one << ": int = const 1;\n";
+        out << "  " << szSlot << ": ptr<int> = ptradd " << ptr << " " << one << ";\n";
+        out << "  store " << szSlot << " " << sz << ";\n";
+        out << "  " << two << ": int = const 2;\n";
+        out << "  " << valSlot << ": ptr<int> = ptradd " << ptr << " " << two << ";\n";
+
+        if (resolvedFrom == "Bool") {
+            std::string asInt = newTemp("b2i");
+            out << "  " << asInt << ": int = bool2int " << valReg << ";\n";
+            out << "  store " << valSlot << " " << asInt << ";\n";
+        } else {
+            out << "  store " << valSlot << " " << valReg << ";\n";
+        }
+        return ptr;
+    }
+    return valReg;
+}
+
 std::string CodeGenerator::emitExpr(const std::shared_ptr<ExprNode>& expr) {
     if (!expr) {
         std::string dummy = newTemp("zero");
@@ -642,6 +696,105 @@ std::string CodeGenerator::emitExpr(const std::shared_ptr<ExprNode>& expr) {
         }
         for (const auto& r : argRegs) out << " " << r;
         out << ";\n";
+        return resReg;
+    }
+
+    // 13. Case: case expr of x1 : T1 => e1; ... esac
+    if (auto caseNode = std::dynamic_pointer_cast<CaseASTNode>(expr)) {
+        std::string subjReg = emitExpr(caseNode->expr);
+        std::string subjCoolType = resolveCoolType(caseNode->expr->inferredType, currentClassName);
+
+        std::string resReg = newTemp("case_res");
+        std::string resBrilType = coolToBrilType(caseNode->inferredType, currentClassName);
+        std::string endLbl = newLabel("endcase");
+        std::string abortLbl = newLabel("case_abort");
+
+        std::string tagReg = newTemp("case_tag");
+
+        // 1. Obtém a classTag dinâmica do sujeito do case (e aborta se for void)
+        if (subjCoolType == "Int" || subjCoolType == "Bool") {
+            int staticTag = layouts.at(subjCoolType).classTag;
+            out << "  " << tagReg << ": int = const " << staticTag << ";\n";
+        } else {
+            std::string asInt = newTemp("p2i");
+            std::string zero = newTemp("zero");
+            std::string isNull = newTemp("isnull");
+            std::string validLbl = newLabel("case_valid");
+
+            out << "  " << asInt << ": int = ptrtoint " << subjReg << ";\n";
+            out << "  " << zero << ": int = const 0;\n";
+            out << "  " << isNull << ": bool = eq " << asInt << " " << zero << ";\n";
+            out << "  br " << isNull << " " << abortLbl << " " << validLbl << ";\n";
+            out << validLbl << ":\n";
+            out << "  " << tagReg << ": int = load " << subjReg << ";\n";
+        }
+
+        // Cria um rótulo para cada ramo do case
+        std::vector<std::string> branchLabels;
+        for (size_t i = 0; i < caseNode->branches.size(); ++i) {
+            branchLabels.push_back(newLabel("case_br_" + std::to_string(i)));
+        }
+
+        // 2. Para cada classe existente no programa, determina o ramo mais específico
+        // (menor distância na hierarquia de herança) e emite o desvio pela tag
+        int checkIdx = 0;
+        for (const std::string& clsName : orderedClasses) {
+            int bestBranch = -1;
+            int bestDist = 1e9;
+
+            for (size_t i = 0; i < caseNode->branches.size(); ++i) {
+                int dist = inheritanceDistance(clsName, caseNode->branches[i].type);
+                if (dist >= 0 && dist < bestDist) {
+                    bestDist = dist;
+                    bestBranch = static_cast<int>(i);
+                }
+            }
+
+            // Se esta classe casa com algum ramo do case, emite a comparação de tag
+            if (bestBranch >= 0) {
+                std::string nextChk = newLabel("case_chk_" + std::to_string(checkIdx++));
+                std::string clsTagReg = newTemp("ctag");
+                std::string eqReg = newTemp("ceq");
+
+                out << "  " << clsTagReg << ": int = const " << layouts.at(clsName).classTag << ";\n";
+                out << "  " << eqReg << ": bool = eq " << tagReg << " " << clsTagReg << ";\n";
+                out << "  br " << eqReg << " " << branchLabels[bestBranch] << " " << nextChk << ";\n";
+                out << nextChk << ":\n";
+            }
+        }
+
+        // Se nenhuma tag casou (ou se o objeto era void), aborta em tempo de execução
+        out << abortLbl << ":\n";
+        std::string dummySelf = emitDefaultValue("Object");
+        out << "  call @Object_abort " << dummySelf << ";\n";
+        std::string abortVal = emitDefaultValue(caseNode->inferredType);
+        out << "  " << resReg << ": " << resBrilType << " = id " << abortVal << ";\n";
+        out << "  jmp " << endLbl << ";\n";
+
+        // 3. Emite o corpo de cada ramo ligando a variável local ao valor do sujeito
+        for (size_t i = 0; i < caseNode->branches.size(); ++i) {
+            const auto& br = caseNode->branches[i];
+            out << branchLabels[i] << ":\n";
+
+            enterLocalScope();
+            std::string boundReg = newTemp("case_" + br.name);
+            std::string brilBranchType = coolToBrilType(br.type, currentClassName);
+
+            // Se o sujeito era Int/Bool primitivo e o ramo espera Object, encaixota
+            std::string preparedVal = boxValueIfNeeded(subjReg, subjCoolType, br.type);
+            out << "  " << boundReg << ": " << brilBranchType << " = id " << preparedVal << ";\n";
+            addLocal(br.name, boundReg, br.type);
+
+            std::string brResult = emitExpr(br.expr);
+            // Garante compatibilidade de tipo caso o resultado do case seja Object
+            std::string finalBrResult = boxValueIfNeeded(brResult, br.expr->inferredType, caseNode->inferredType);
+            out << "  " << resReg << ": " << resBrilType << " = id " << finalBrResult << ";\n";
+
+            exitLocalScope();
+            out << "  jmp " << endLbl << ";\n";
+        }
+
+        out << endLbl << ":\n";
         return resReg;
     }
 
